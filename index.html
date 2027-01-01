@@ -152,6 +152,7 @@
 
 <script src="peerjs.min.js"></script>
 <script src="qrcode-generator.js"></script>
+<script src="mqtt.min.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -161,6 +162,43 @@ const dead = (v,z)=> Math.abs(v)<z ? 0 : v - Math.sign(v)*z;
 const params = new URLSearchParams(location.search);
 const isControl = params.get("control")==="1";
 const PEER_PREFIX = "divine-sports-";
+const MQTT_URLS = ["wss://broker.hivemq.com:8884/mqtt", "wss://broker.emqx.io:8084/mqtt"];
+function connectMqttFallback(clientId, subscribeTopic, onMessage, onReady){
+  const api = { connected:false, publish(topic,payload){
+    if(api._client && api.connected) api._client.publish(topic, payload, {qos:0});
+  }};
+  if(!window.mqtt) return api;
+  let idx = 0;
+  function attempt(){
+    let client;
+    try{
+      client = mqtt.connect(MQTT_URLS[idx % MQTT_URLS.length],
+        {clientId:clientId+"-"+randId(), clean:true, reconnectPeriod:0, connectTimeout:6000});
+    }catch(e){ idx++; setTimeout(attempt, 1500); return; }
+    api._client = client;
+    let settled = false;
+    client.on("connect", ()=>{
+      settled = true; api.connected = true;
+      client.subscribe(subscribeTopic, {qos:0}, ()=>{ if(onReady) onReady(); });
+    });
+    client.on("message", (t,p)=>onMessage(t,p));
+    const fail = ()=>{
+      if(api._client !== client) return;
+      const wasReady = api.connected;
+      api.connected = false;
+      try{ client.end(true); }catch(e){}
+      if(!settled || wasReady){ settled = true; idx++; setTimeout(attempt, wasReady?2000:300); }
+    };
+    client.on("error", fail);
+    client.on("close", fail);
+    setTimeout(()=>{ if(!api.connected) fail(); }, 7500);
+  }
+  attempt();
+  return api;
+}
+const topicToHost = room => "divine-sports-v1/" + room.toLowerCase() + "/to-host";
+const topicToControl = room => "divine-sports-v1/" + room.toLowerCase() + "/to-control";
+const randId = () => Math.random().toString(16).slice(2,10);
 
 function peerErrorText(err){
   const t = (err && err.type) || "";
@@ -197,7 +235,7 @@ if(!isControl){
   }
 
   const S = {
-    connected:false, conn:null,
+    connected:false, conn:null, mqtt:null, transport:"", lastSwingId:null,
     tx:0, ty:0, x:0, y:0, roll:0, tRoll:0,
     a:false, b:false, prevA:false, prevB:false,
     sens:1, invX:false, invY:false,
@@ -212,70 +250,95 @@ if(!isControl){
 
   function setStatus(txt, cls){ const el=$("hStatus"); el.textContent=txt; el.className="status"+(cls?" "+cls:""); }
   function setMsg(txt){ $("msg").textContent = txt; }
+  function sendToControl(d){
+    if(S.conn && S.conn.open){ S.conn.send(d); return true; }
+    if(S.mqtt && S.mqtt.connected){ S.mqtt.publish(topicToControl(room), JSON.stringify(d)); return true; }
+    return false;
+  }
+  function markConnected(via){
+    if(S.connected && S.transport===via) return;
+    const first = !S.connected;
+    S.connected = true; S.transport = via;
+    setStatus("Teléfono conectado ("+via+"). Activa los sensores y calibra.","ok");
+    if(first) setMsg("Conectado. Calibra y mueve el teléfono.");
+  }
+  function handleData(d, via){
+    if(!d || typeof d!=="object") return;
+    S.msgs++;
+    if(d.type==="pong"){ S.rtt = Math.round(performance.now()-d.t); return; }
+    if(d.type==="hello"){
+      markConnected(via);
+      sendToControl({type:"welcome", via});
+      sendToControl({type:"vibrate", ms:80});
+      return;
+    }
+    if(d.type==="swing"){
+      if(d.id && d.id===S.lastSwingId) return;
+      S.lastSwingId = d.id || null;
+      markConnected(via);
+      S.power = d.power;
+      $("mSwing").textContent = d.power + "%";
+      $("powerFill").style.width = d.power + "%";
+      setMsg("¡Swing! Fuerza " + d.power + "%");
+      S.balls.push({x:S.x, y:S.y, vx:S.x*0.6, vy:-1.6-d.power/60, r:0.045, life:1});
+      setTimeout(()=>{ $("powerFill").style.width="0%"; }, 900);
+      return;
+    }
+    if(d.type==="calibrated"){ setMsg("Calibrado. Ahora apunta a los objetivos."); return; }
+    if(d.type!=="state") return;
+    markConnected(via);
+    if(d.mode==="touch"){
+      S.tx = clamp(d.touchX,-1,1); S.ty = clamp(d.touchY,-1,1); S.tRoll = 0;
+      $("mAngles").textContent = "táctil";
+    } else {
+      const yaw = dead(d.yaw||0, 1.5), pitch = dead(d.pitch||0, 1.5);
+      S.tx = clamp((yaw/34) * S.sens * (S.invX?-1:1), -1, 1);
+      S.ty = clamp((-pitch/26) * S.sens * (S.invY?-1:1), -1, 1);
+      S.tRoll = clamp(d.roll||0, -60, 60);
+      $("mAngles").textContent = Math.round(yaw)+"° / "+Math.round(pitch)+"°";
+    }
+    S.a = !!d.a; S.b = !!d.b;
+    if(S.a && !S.prevA) onButtonA();
+    if(S.b && !S.prevB){ S.flash = 1; setMsg("Botón B"); }
+    S.prevA = S.a; S.prevB = S.b;
+  }
 
-  if(!window.Peer){
-    setStatus("No cargó la librería de conexión. Revisa el internet de la PC y recarga.","err");
-  } else {
+  if(window.Peer){
     const peer = new Peer(PEER_PREFIX + room.toLowerCase());
-    peer.on("open", ()=> setStatus("Sala lista. Escanea el QR con tu teléfono."));
+    peer.on("open", ()=>{ if(!S.connected) setStatus("Sala lista. Escanea el QR con tu teléfono."); });
     peer.on("error", err=>{
       if(err.type==="unavailable-id"){ location.reload(); return; }
-      setStatus(peerErrorText(err),"err");
+      if(!S.connected) setStatus("Sala lista. Escanea el QR con tu teléfono.");
     });
     peer.on("connection", conn=>{
       if(S.conn && S.conn.open){ conn.on("open",()=>conn.send({type:"busy"})); return; }
       S.conn = conn;
       conn.on("open", ()=>{
-        S.connected = true;
-        setStatus("Teléfono conectado. Activa los sensores y calibra.","ok");
-        setMsg("Conectado. Calibra y mueve el teléfono.");
-        conn.send({type:"welcome"});
+        markConnected("directa");
+        conn.send({type:"welcome", via:"directa"});
         conn.send({type:"vibrate", ms:80});
       });
-      conn.on("data", d=>{
-        if(!d || typeof d!=="object") return;
-        S.msgs++;
-        if(d.type==="pong"){ S.rtt = Math.round(performance.now()-d.t); return; }
-        if(d.type==="swing"){
-          S.power = d.power;
-          $("mSwing").textContent = d.power + "%";
-          $("powerFill").style.width = d.power + "%";
-          setMsg("¡Swing! Fuerza " + d.power + "%");
-          S.balls.push({x:S.x, y:S.y, vx:S.x*0.6, vy:-1.6-d.power/60, r:0.045, life:1});
-          setTimeout(()=>{ $("powerFill").style.width="0%"; }, 900);
-          return;
-        }
-        if(d.type==="calibrated"){ setMsg("Calibrado. Ahora apunta a los objetivos."); return; }
-        if(d.type!=="state") return;
-        if(d.mode==="touch"){
-          S.tx = clamp(d.touchX,-1,1); S.ty = clamp(d.touchY,-1,1); S.tRoll = 0;
-          $("mAngles").textContent = "táctil";
-        } else {
-          const yaw = dead(d.yaw||0, 1.5), pitch = dead(d.pitch||0, 1.5);
-          S.tx = clamp((yaw/34) * S.sens * (S.invX?-1:1), -1, 1);
-          S.ty = clamp((-pitch/26) * S.sens * (S.invY?-1:1), -1, 1);
-          S.tRoll = clamp(d.roll||0, -60, 60);
-          $("mAngles").textContent = Math.round(yaw)+"° / "+Math.round(pitch)+"°";
-        }
-        S.a = !!d.a; S.b = !!d.b;
-        if(S.a && !S.prevA) onButtonA();
-        if(S.b && !S.prevB){ S.flash = 1; setMsg("Botón B"); }
-        S.prevA = S.a; S.prevB = S.b;
-      });
+      conn.on("data", d=>handleData(d, "directa"));
       conn.on("close", ()=>{
-        S.connected=false; S.conn=null; S.a=S.b=false;
-        setStatus("El teléfono se desconectó. Vuelve a escanear el QR.");
-        setMsg("Esperando tu teléfono…");
+        S.conn=null; S.a=S.b=false;
+        if(S.transport==="directa"){
+          S.connected=false; S.transport="";
+          setStatus("El teléfono se desconectó. Vuelve a escanear el QR.");
+          setMsg("Esperando tu teléfono…");
+        }
       });
-      conn.on("error", ()=> setStatus("Se cortó la conexión con el teléfono.","err"));
     });
-    setInterval(()=>{
-      if(S.conn && S.conn.open) S.conn.send({type:"ping", t:performance.now()});
-      S.rate = S.msgs; S.msgs = 0;
-      $("mRate").textContent = S.rate;
-      $("mRtt").textContent = S.rtt===null ? "— ms" : S.rtt+" ms";
-    }, 1000);
   }
+  /* Vía de respaldo por internet, por si la conexión directa no se establece */
+  S.mqtt = connectMqttFallback("divine-host-"+room.toLowerCase(), topicToHost(room),
+    (topic, payload)=>{ try{ handleData(JSON.parse(payload.toString()), "respaldo"); }catch(e){} },
+    null);
+  setInterval(()=>{
+    sendToControl({type:"ping", t:performance.now()});
+    S.rate = S.msgs; S.msgs = 0;
+    $("mRate").textContent = S.rate;
+    $("mRtt").textContent = S.rtt===null ? "— ms" : S.rtt+" ms";
+  }, 1000);
 
   function onButtonA(){
     let best=-1, bestD=1e9;
@@ -293,7 +356,7 @@ if(!isControl){
         S.particles.push({x:t.x,y:t.y,vx:Math.cos(ang)*sp,vy:Math.sin(ang)*sp,life:1,hue:t.hue});
       }
       S.targets[best] = spawnTarget();
-      if(S.conn && S.conn.open) S.conn.send({type:"vibrate", ms:60});
+      sendToControl({type:"vibrate", ms:60});
     } else {
       setMsg("A: no le diste a ningún objetivo.");
     }
@@ -310,7 +373,7 @@ if(!isControl){
     else document.documentElement.requestFullscreen().catch(()=>{});
   });
   $("vibBtn").addEventListener("click", ()=>{
-    if(S.conn && S.conn.open){ S.conn.send({type:"vibrate", ms:200}); setMsg("Vibración enviada al teléfono."); }
+    if(S.connected && sendToControl({type:"vibrate", ms:200})) setMsg("Vibración enviada al teléfono.");
     else setMsg("Primero conecta el teléfono.");
   });
   $("copyBtn").addEventListener("click", async ()=>{
@@ -415,7 +478,7 @@ if(isControl){
   $("control").classList.remove("hidden");
   const room = (params.get("room")||"").toUpperCase();
   const C = {
-    conn:null, mode:"touch", sensorsOn:false,
+    conn:null, mqtt:null, mqttReady:false, welcomed:false, mode:"touch", sensorsOn:false,
     alpha:null, beta:null, gamma:null,
     base:null, yaw:0, pitch:0, roll:0,
     touchX:0, touchY:0, a:false, b:false,
@@ -424,41 +487,58 @@ if(isControl){
   function setStatus(txt, cls){ const el=$("cStatus"); el.textContent=txt; el.className=cls||""; }
   function vibrate(ms){ if(navigator.vibrate) navigator.vibrate(ms); }
 
+  function send(d){
+    if(C.conn && C.conn.open){ C.conn.send(d); return; }
+    if(C.mqtt && C.mqtt.connected) C.mqtt.publish(topicToHost(room), JSON.stringify(d));
+  }
+  function onWelcome(via){
+    if(C.welcomed) return;
+    C.welcomed = true;
+    setStatus("Conectado a la sala "+room+" ("+via+"). Ahora activa los sensores.","ok");
+    vibrate(80);
+    if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(()=>{});
+  }
+  function handleControlData(d, via){
+    if(!d || typeof d!=="object") return;
+    if(d.type==="ping") send({type:"pong", t:d.t});
+    if(d.type==="welcome") onWelcome(d.via || via);
+    if(d.type==="vibrate") vibrate(d.ms||100);
+    if(d.type==="busy") setStatus("Esa sala ya tiene un teléfono conectado.","err");
+  }
+
   if(!room){
     setStatus("Falta el código de sala. Escanea el QR de la pantalla de la PC.","err");
-  } else if(!window.Peer){
-    setStatus("No cargó la librería de conexión. Revisa tu internet y recarga.","err");
-    $("retryBtn").classList.remove("hidden");
   } else {
-    const peer = new Peer();
-    peer.on("open", ()=>{
-      const conn = peer.connect(PEER_PREFIX + room.toLowerCase(), {serialization:"json"});
-      C.conn = conn;
-      conn.on("open", ()=>{
-        setStatus("Conectado a la sala "+room+". Ahora activa los sensores.","ok");
-        vibrate(80);
-        if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(()=>{});
+    if(window.Peer){
+      const peer = new Peer();
+      peer.on("open", ()=>{
+        const conn = peer.connect(PEER_PREFIX + room.toLowerCase(), {serialization:"json"});
+        C.conn = conn;
+        conn.on("open", ()=>{ onWelcome("directa"); send({type:"hello"}); });
+        conn.on("data", d=>handleControlData(d, "directa"));
+        conn.on("close", ()=>{
+          if(!C.mqttReady){
+            setStatus("Se perdió la conexión con la PC.","err");
+            $("retryBtn").classList.remove("hidden");
+          }
+        });
       });
-      conn.on("data", d=>{
-        if(!d || typeof d!=="object") return;
-        if(d.type==="ping") conn.send({type:"pong", t:d.t});
-        if(d.type==="vibrate") vibrate(d.ms||100);
-        if(d.type==="busy") setStatus("Esa sala ya tiene un teléfono conectado.","err");
+      peer.on("error", ()=>{
+        if(!C.welcomed) setStatus("Conectando con la PC por la vía de respaldo…");
       });
-      conn.on("close", ()=>{
-        setStatus("Se perdió la conexión con la PC.","err");
+    }
+    /* Vía de respaldo por internet, por si la conexión directa no se establece */
+    C.mqtt = connectMqttFallback("divine-control-"+room.toLowerCase(), topicToControl(room),
+      (topic, payload)=>{ try{ handleControlData(JSON.parse(payload.toString()), "respaldo"); }catch(e){} },
+      ()=>{ C.mqttReady = true; send({type:"hello"}); });
+    setTimeout(()=>{
+      if(!C.welcomed){
+        setStatus("No pude conectar con la PC. Revisa que su pantalla siga abierta con el QR y que ambos tengan internet.","err");
         $("retryBtn").classList.remove("hidden");
-      });
-      conn.on("error", ()=> setStatus("Se cortó la conexión con la PC.","err"));
-    });
-    peer.on("error", err=>{
-      setStatus(peerErrorText(err),"err");
-      $("retryBtn").classList.remove("hidden");
-    });
+      }
+    }, 15000);
   }
   $("retryBtn").addEventListener("click", ()=>location.reload());
-
-  function send(d){ if(C.conn && C.conn.open) C.conn.send(d); }
 
   /* ---- sensores ---- */
   function onOrientation(e){
@@ -491,7 +571,7 @@ if(isControl){
     if(mag > 15 && now - C.lastSwing > 750){
       C.lastSwing = now;
       const power = clamp(Math.round((mag-8)/26*100), 5, 100);
-      send({type:"swing", power});
+      send({type:"swing", power, id:Date.now()+"-"+randId()});
       vibrate(40);
     }
   }
