@@ -279,9 +279,9 @@ if(!isControl){
       S.tx = clamp(d.touchX,-1,1); S.ty = clamp(d.touchY,-1,1); S.tRoll = 0;
       $("mAngles").textContent = "táctil";
     } else {
-      const yaw = dead(d.yaw||0, 1.5), pitch = dead(d.pitch||0, 1.5);
-      S.tx = clamp((yaw/34) * S.sens * (S.invX?-1:1), -1, 1);
-      S.ty = clamp((-pitch/26) * S.sens * (S.invY?-1:1), -1, 1);
+      const yaw = dead(d.yaw||0, 2.2), pitch = dead(d.pitch||0, 2.2);
+      S.tx = clamp((-yaw/34) * S.sens * (S.invX?-1:1), -1, 1);
+      S.ty = clamp((pitch/26) * S.sens * (S.invY?-1:1), -1, 1);
       S.tRoll = clamp(d.roll||0, -60, 60);
       $("mAngles").textContent = Math.round(yaw)+"° / "+Math.round(pitch)+"°";
     }
@@ -380,8 +380,8 @@ if(!isControl){
   let last = performance.now();
   function frame(now){
     const dt = Math.min((now-last)/1000, 0.05); last = now;
-    S.x += (S.tx-S.x)*Math.min(1, dt*18);
-    S.y += (S.ty-S.y)*Math.min(1, dt*18);
+    S.x += (S.tx-S.x)*Math.min(1, dt*12);
+    S.y += (S.ty-S.y)*Math.min(1, dt*12);
     S.roll += (S.tRoll-S.roll)*Math.min(1, dt*14);
     S.flash = Math.max(0, S.flash - dt*3);
     S.trail.push({x:S.x,y:S.y}); if(S.trail.length>22) S.trail.shift();
@@ -535,7 +535,7 @@ if(isControl){
     const yaw = wrapDeg(C.alpha - C.base.alpha);
     const pitch = C.beta - C.base.beta;
     const roll = C.gamma - C.base.gamma;
-    const k=0.55;
+    const k=0.35;
     C.yaw += wrapDeg(yaw - C.yaw)*k;
     C.pitch += (pitch - C.pitch)*k;
     C.roll += (roll - C.roll)*k;
