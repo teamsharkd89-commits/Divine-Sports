@@ -152,7 +152,7 @@
 
 <script src="peerjs.min.js"></script>
 <script src="qrcode-generator.js"></script>
-<script src="mqtt.min.js"></script>
+<script src="supabase.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -162,42 +162,30 @@ const dead = (v,z)=> Math.abs(v)<z ? 0 : v - Math.sign(v)*z;
 const params = new URLSearchParams(location.search);
 const isControl = params.get("control")==="1";
 const PEER_PREFIX = "divine-sports-";
-const MQTT_URLS = ["wss://broker.hivemq.com:8884/mqtt", "wss://broker.emqx.io:8084/mqtt"];
-function connectMqttFallback(clientId, subscribeTopic, onMessage, onReady){
-  const api = { connected:false, publish(topic,payload){
-    if(api._client && api.connected) api._client.publish(topic, payload, {qos:0});
+const SUPABASE_URL = "https://egitirvouoisvusmqici.supabase.co";
+const SUPABASE_KEY = "sb_publishable_2zROELkgSWjrMrVsXcQEmA_V1ug54fc";
+/* Vía de respaldo por internet (Supabase Realtime, puerto seguro normal):
+   entra solo si la conexión directa entre PC y teléfono no se establece. */
+function connectSupabaseRoom(room, listenEvent, onMessage, onReady){
+  const api = { connected:false, send(event, payload){
+    if(api._channel && api.connected)
+      api._channel.send({type:"broadcast", event, payload});
   }};
-  if(!window.mqtt) return api;
-  let idx = 0;
-  function attempt(){
-    let client;
-    try{
-      client = mqtt.connect(MQTT_URLS[idx % MQTT_URLS.length],
-        {clientId:clientId+"-"+randId(), clean:true, reconnectPeriod:0, connectTimeout:6000});
-    }catch(e){ idx++; setTimeout(attempt, 1500); return; }
-    api._client = client;
-    let settled = false;
-    client.on("connect", ()=>{
-      settled = true; api.connected = true;
-      client.subscribe(subscribeTopic, {qos:0}, ()=>{ if(onReady) onReady(); });
+  if(!window.supabase) return api;
+  try{
+    const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY,
+      {auth:{persistSession:false, autoRefreshToken:false}});
+    const channel = client.channel("divine-sports-" + room.toLowerCase(),
+      {config:{broadcast:{self:false, ack:false}}});
+    api._channel = channel;
+    channel.on("broadcast", {event:listenEvent}, msg=>onMessage(msg.payload));
+    channel.subscribe(status=>{
+      if(status==="SUBSCRIBED"){ api.connected=true; if(onReady) onReady(); }
+      if(status==="CHANNEL_ERROR" || status==="TIMED_OUT" || status==="CLOSED") api.connected=false;
     });
-    client.on("message", (t,p)=>onMessage(t,p));
-    const fail = ()=>{
-      if(api._client !== client) return;
-      const wasReady = api.connected;
-      api.connected = false;
-      try{ client.end(true); }catch(e){}
-      if(!settled || wasReady){ settled = true; idx++; setTimeout(attempt, wasReady?2000:300); }
-    };
-    client.on("error", fail);
-    client.on("close", fail);
-    setTimeout(()=>{ if(!api.connected) fail(); }, 7500);
-  }
-  attempt();
+  }catch(e){}
   return api;
 }
-const topicToHost = room => "divine-sports-v1/" + room.toLowerCase() + "/to-host";
-const topicToControl = room => "divine-sports-v1/" + room.toLowerCase() + "/to-control";
 const randId = () => Math.random().toString(16).slice(2,10);
 
 function peerErrorText(err){
@@ -235,7 +223,7 @@ if(!isControl){
   }
 
   const S = {
-    connected:false, conn:null, mqtt:null, transport:"", lastSwingId:null,
+    connected:false, conn:null, rt:null, transport:"", lastSwingId:null,
     tx:0, ty:0, x:0, y:0, roll:0, tRoll:0,
     a:false, b:false, prevA:false, prevB:false,
     sens:1, invX:false, invY:false,
@@ -252,7 +240,7 @@ if(!isControl){
   function setMsg(txt){ $("msg").textContent = txt; }
   function sendToControl(d){
     if(S.conn && S.conn.open){ S.conn.send(d); return true; }
-    if(S.mqtt && S.mqtt.connected){ S.mqtt.publish(topicToControl(room), JSON.stringify(d)); return true; }
+    if(S.rt && S.rt.connected){ S.rt.send("to-control", d); return true; }
     return false;
   }
   function markConnected(via){
@@ -330,9 +318,8 @@ if(!isControl){
     });
   }
   /* Vía de respaldo por internet, por si la conexión directa no se establece */
-  S.mqtt = connectMqttFallback("divine-host-"+room.toLowerCase(), topicToHost(room),
-    (topic, payload)=>{ try{ handleData(JSON.parse(payload.toString()), "respaldo"); }catch(e){} },
-    null);
+  S.rt = connectSupabaseRoom(room, "to-host",
+    payload=>handleData(payload, "respaldo"), null);
   setInterval(()=>{
     sendToControl({type:"ping", t:performance.now()});
     S.rate = S.msgs; S.msgs = 0;
@@ -478,7 +465,7 @@ if(isControl){
   $("control").classList.remove("hidden");
   const room = (params.get("room")||"").toUpperCase();
   const C = {
-    conn:null, mqtt:null, mqttReady:false, welcomed:false, mode:"touch", sensorsOn:false,
+    conn:null, rt:null, welcomed:false, mode:"touch", sensorsOn:false,
     alpha:null, beta:null, gamma:null,
     base:null, yaw:0, pitch:0, roll:0,
     touchX:0, touchY:0, a:false, b:false,
@@ -489,7 +476,7 @@ if(isControl){
 
   function send(d){
     if(C.conn && C.conn.open){ C.conn.send(d); return; }
-    if(C.mqtt && C.mqtt.connected) C.mqtt.publish(topicToHost(room), JSON.stringify(d));
+    if(C.rt && C.rt.connected) C.rt.send("to-host", d);
   }
   function onWelcome(via){
     if(C.welcomed) return;
@@ -517,7 +504,7 @@ if(isControl){
         conn.on("open", ()=>{ onWelcome("directa"); send({type:"hello"}); });
         conn.on("data", d=>handleControlData(d, "directa"));
         conn.on("close", ()=>{
-          if(!C.mqttReady){
+          if(!(C.rt && C.rt.connected)){
             setStatus("Se perdió la conexión con la PC.","err");
             $("retryBtn").classList.remove("hidden");
           }
@@ -528,15 +515,15 @@ if(isControl){
       });
     }
     /* Vía de respaldo por internet, por si la conexión directa no se establece */
-    C.mqtt = connectMqttFallback("divine-control-"+room.toLowerCase(), topicToControl(room),
-      (topic, payload)=>{ try{ handleControlData(JSON.parse(payload.toString()), "respaldo"); }catch(e){} },
-      ()=>{ C.mqttReady = true; send({type:"hello"}); });
+    C.rt = connectSupabaseRoom(room, "to-control",
+      payload=>handleControlData(payload, "respaldo"),
+      ()=>send({type:"hello"}));
     setTimeout(()=>{
       if(!C.welcomed){
         setStatus("No pude conectar con la PC. Revisa que su pantalla siga abierta con el QR y que ambos tengan internet.","err");
         $("retryBtn").classList.remove("hidden");
       }
-    }, 15000);
+    }, 25000);
   }
   $("retryBtn").addEventListener("click", ()=>location.reload());
 
